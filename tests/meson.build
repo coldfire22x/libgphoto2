@@ -63,6 +63,18 @@ test(
   suite: 'no-ci',
 )
 
+test_filesys_capture_exe = executable(
+  'test-filesys-capture',
+  'test-filesys-capture.c',
+  dependencies: libgphoto2_dep,
+)
+
+test(
+  'test-filesys-capture',
+  test_filesys_capture_exe,
+  env: gp_test_env,
+)
+
 test_camera_list_exe = executable(
   'test-camera-list',
   'test-camera-list.c',

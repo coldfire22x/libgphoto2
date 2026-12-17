@@ -86,6 +86,18 @@ test_filesys_LDADD   = \
 	$(INTLLIBS)
 
 
+# Test gp_filesystem_* handling of files appended by a capture
+TESTS          += test-filesys-capture
+check_PROGRAMS += test-filesys-capture
+test_filesys_capture_SOURCES = test-filesys-capture.c
+test_filesys_capture_LDADD   = \
+	$(top_builddir)/libgphoto2/libgphoto2.la \
+	$(top_builddir)/libgphoto2_port/libgphoto2_port/libgphoto2_port.la \
+	$(LIBLTDL) \
+	$(LIBEXIF_LIBS) \
+	$(INTLLIBS)
+
+
 # Print a list of all cameras supported by this build of libgphoto2
 TESTS          += test-camera-list
 INSTALL_TESTS  += test-camera-list

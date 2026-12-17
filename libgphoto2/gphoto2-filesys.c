@@ -793,6 +793,8 @@ gp_filesystem_append (CameraFilesystem *fs, const char *folder,
 		ret = gp_filesystem_list_files (fs, folder, xlist, context);
 		gp_list_free (xlist);
 		CR (ret);
+		/* listing may have changed the tree */
+		CR (find_folder (fs, folder, &f, context));
 	}
 	ret = internal_append (fs, f, filename, context);
 	if (ret == GP_ERROR_FILE_EXISTS) /* not an error here ... just in case we add files twice to the list */
@@ -1069,15 +1071,35 @@ gp_filesystem_list_folders (CameraFilesystem *fs, const char *folder,
 
 	/* If the folder is dirty, query the contents. */
 	if (f->folders_dirty && fs->folder_list_func) {
+		CameraFilesystemFolder	**cur;
+
 		GP_LOG_D ("... is dirty, getting from camera");
 		CR (fs->folder_list_func (fs, folder, list,
 					  fs->data, context));
-		CR (delete_all_folders (fs, folder, context));
+
+		/*
+		 * Merge the listing into what is known. Subfolders that still
+		 * exist keep their contents: a capture may have appended a file
+		 * to one (see gp_filesystem_append), and callers can hold
+		 * pointers to them. Only remove the ones that are gone.
+		 */
+		cur = &f->folders;
+		while (*cur) {
+			if (gp_list_find_by_name (list, NULL, (*cur)->name) < GP_OK) {
+				recurse_delete_folder (fs, *cur);
+				delete_folder (fs, cur); /* will also advance to next */
+			} else
+				cur = &(*cur)->next;
+		}
 
 		CR (count = gp_list_count (list));
 		for (y = 0; y < count; y++) {
 			CR (gp_list_get_name (list, y, &name));
-			CR (append_folder_one (f, name, NULL));
+			for (new = f->folders; new; new = new->next)
+				if (!strcmp (new->name, name))
+					break;
+			if (!new)
+				CR (append_folder_one (f, name, NULL));
 		}
 		/* FIXME: why not just return (GP_OK); ? the list should be fine */
 		gp_list_reset (list);
