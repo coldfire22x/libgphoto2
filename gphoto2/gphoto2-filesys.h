@@ -239,6 +239,8 @@ int gp_filesystem_free	 (CameraFilesystem *fs);
 /* Manual editing */
 int gp_filesystem_append           (CameraFilesystem *fs, const char *folder,
 				    const char *filename, GPContext *context);
+int gp_filesystem_append_captured  (CameraFilesystem *fs, const char *folder,
+				    const char *filename, GPContext *context);
 int gp_filesystem_set_info_noop    (CameraFilesystem *fs,
 				    const char *folder, const char *filename,
 				    CameraFileInfo info, GPContext *context);
