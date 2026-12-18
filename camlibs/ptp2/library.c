@@ -3370,8 +3370,26 @@ camera_exit (Camera *camera, GPContext *context)
 			break;
 		}
 
-		if (camera->pl->checkevents)
-			ptp_check_event (params);
+		if (camera->pl->checkevents) {
+			/* The events are only logged here. ptp_check_event()
+			 * waits for one when none is pending (up to 2x150 ms
+			 * over USB), so just take the ones already received.
+			 * Keep ptp_check_event() where it does something else:
+			 * Nikon and older Canon fetch events with vendor
+			 * operations that also drain the camera's own queue,
+			 * Canon EOS has its own event queue and must not have
+			 * the interrupt pipe polled here (ptp_check_event()
+			 * returns at once for it, ptp_check_event_queue() would
+			 * read the pipe), and Olympus XML wrapping decodes its
+			 * events in its own event_check. */
+			if (	(params->deviceinfo.VendorExtensionID == PTP_VENDOR_NIKON) ||
+				(params->deviceinfo.VendorExtensionID == PTP_VENDOR_CANON) ||
+				(params->device_flags & DEVICE_FLAG_OLYMPUS_XML_WRAPPED)
+			)
+				ptp_check_event (params);
+			else
+				ptp_check_event_queue (params);
+		}
 		while (ptp_get_one_event (params, &event))
 			GP_LOG_D ("missed ptp event 0x%x (param1=%x)", event.Code, event.Param1);
 
@@ -3475,6 +3493,27 @@ find_object_path (Camera *camera, PTPObject **ob, CameraFilePath *path)
  * folder, uploading objects, or captured images.
  */
 
+/* Is this an OM-D body that saves captures to the SD card only? Then the
+ * captured image is on the card and the folder listing includes it.
+ * Capture target values: 1 = PC, 2 = SD card, 3 = PC and SD card. */
+static int
+olympus_omd_captures_to_card (PTPParams *params)
+{
+	PTPDevicePropDesc	dpd;
+	int			card;
+
+	if (params->deviceinfo.VendorExtensionID != PTP_VENDOR_GP_OLYMPUS_OMD)
+		return 0;
+	if (!ptp_property_issupported (params, PTP_DPC_OLYMPUS_CaptureTarget))
+		return 0;
+	memset (&dpd, 0, sizeof (dpd));
+	if (ptp_generic_getdevicepropdesc (params, PTP_DPC_OLYMPUS_CaptureTarget, &dpd) != PTP_RC_OK)
+		return 0;
+	card = (dpd.DataType == PTP_DTC_UINT16) && (dpd.CurrentValue.u16 == 2);
+	ptp_free_devicepropdesc (&dpd);
+	return card;
+}
+
 static int
 add_object_to_fs_and_path (Camera *camera, uint32_t handle, CameraFilePath *path, GPContext *context)
 {
@@ -3510,8 +3549,16 @@ add_object_to_fs_and_path (Camera *camera, uint32_t handle, CameraFilePath *path
 	if (is_folder)
 		/* FIXME: gp_filesystem_reset */
 		return GP_OK;
-	/* The gp_filesystem_append function only appends files */
-	CR ( gp_filesystem_append (camera->fs, path->folder, path->name, context));
+	/* The gp_filesystem_append function only appends files.
+	 * On OM-D bodies saving to the card, don't list the whole folder (one
+	 * GetObjectInfo per file) just to add the captured image: it is on
+	 * the card, so the folder listing will include it. Other vendors and
+	 * capture targets keep the plain append until this is tested with
+	 * them (e.g. capture to the PC or to the camera's RAM). */
+	if (olympus_omd_captures_to_card (params))
+		CR (gp_filesystem_append_captured (camera->fs, path->folder, path->name, context));
+	else
+		CR (gp_filesystem_append (camera->fs, path->folder, path->name, context));
 
 	GP_LOG_D ("setting fileinfo in fs");
 	return gp_filesystem_set_info_noop(camera->fs, path->folder, path->name, info, context);
@@ -5827,10 +5874,13 @@ camera_olympus_omd_capture (Camera *camera, CameraCaptureType type, CameraFilePa
 	usleep(100);
 
 	event_start = time_now();
-	do {
+	for (;;) {
+		int	got_event = 0;
+
 		C_PTP_REP (ptp_check_event (params));
 
 		while (ptp_get_one_event(params, &event)) {
+			got_event = 1;
 			/* OM-D C103 is an AF-frame notification, not an object handle. */
 			switch (event.Code) {
 			case PTP_EC_Olympus_ObjectAdded:
@@ -5855,7 +5905,23 @@ camera_olympus_omd_capture (Camera *camera, CameraCaptureType type, CameraFilePa
 				break;
 			}
 		}
-	}  while (waiting_for_timeout (&back_off_wait, event_start, 65000)); /* wait for 0.5 seconds after busy is no longer signaled */
+		/* ptp_check_event() fetches one interrupt event per call. The body
+		 * queues a burst of property and AF events before the object, so
+		 * fetch the next one at once instead of sleeping between them. */
+		if (got_event) {
+			back_off_wait = 0;
+#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+			if (time_since (event_start) < 65000)
+				continue;
+#endif
+			/* Fuzzing builds read the events once and stop: there,
+			 * nothing waits or depends on the wall clock (see
+			 * waiting_for_timeout()), so runs are reproducible. */
+			break;
+		}
+		if (!waiting_for_timeout (&back_off_wait, event_start, 65000))
+			break;
+	}
 
 downloadfile:
 
@@ -8392,6 +8458,41 @@ find_child_rc (PTPParams *params, const char *path, uint32_t storage, uint32_t h
 	ret = ptp_list_folder (params, storage, handle, &handles);
 	if (ret != PTP_RC_OK)
 		return ret;
+
+	/* On OM-D bodies, first try the children whose ObjectInfo is already
+	 * cached, e.g. an image just captured and added with
+	 * gp_filesystem_append_captured() without listing the folder. Loading
+	 * the others costs one GetObjectInfo each, which grows with the number
+	 * of files in the folder. Accept a cached object only when it has
+	 * everything ptp_object_want() would load. Other devices list the
+	 * folder when a captured file is added, so their objects are cached
+	 * anyway; and some of them (iPhone, HP Photosmart 850) report the same
+	 * name twice, where only the in-order scan below picks the same object
+	 * as the folder listing. */
+	if (params->deviceinfo.VendorExtensionID == PTP_VENDOR_GP_OLYMPUS_OMD) {
+		unsigned int cached_want = PTPOBJECT_OBJECTINFO_LOADED | PTPOBJECT_PARENTOBJECT_LOADED;
+
+		/* as in ptp_object_want(): the proplist is only loaded if it can be */
+		if ((params->device_flags & DEVICE_FLAG_PROPLIST_OVERRIDES_OI) &&
+		    !(params->device_flags & DEVICE_FLAG_BROKEN_MTPGETOBJPROPLIST) &&
+		    ptp_operation_issupported (params, PTP_OC_MTP_GetObjPropList))
+			cached_want |= PTPOBJECT_MTPPROPLIST_LOADED;
+		for_each (uint32_t*, poid, handles) {
+			PTPObject *ob;
+			if (PTP_RC_OK != ptp_find_object_in_cache (params, *poid, &ob))
+				continue;
+			if ((ob->flags & cached_want) != cached_want || ob->oi.ParentObject != handle)
+				continue;
+			if (ob->oi.Filename && strlen (ob->oi.Filename) == filename_len &&
+			    !strncmp (ob->oi.Filename, path, filename_len)) {
+				if (retob)
+					*retob = ob;
+				*child = *poid;
+				free_array (&handles);
+				return PTP_RC_OK;
+			}
+		}
+	}
 
 	for_each (uint32_t*, poid, handles) {
 		PTPObject *ob;

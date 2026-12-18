@@ -141,6 +141,7 @@ Makefile.in
 /tests/test-i18n
 /tests/test-init-localedir
 /tests/test-filesys
+/tests/test-filesys-capture
 /tests/test-gphoto2
 /tests/test-pedantic-c11
 /tests/test-pedantic-c2x

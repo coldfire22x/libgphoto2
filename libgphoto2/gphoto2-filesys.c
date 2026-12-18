@@ -53,6 +53,9 @@ typedef struct _CameraFilesystemFile {
 	char *name;
 
 	int info_dirty;
+	/* added by gp_filesystem_append_captured() to a folder that has not
+	 * been listed yet; the camera's listing will include it */
+	int pending;
 
 	CameraFileInfo info;
 
@@ -73,6 +76,9 @@ typedef struct _CameraFilesystemFolder {
 
 	int files_dirty;
 	int folders_dirty;
+	/* gp_filesystem_append_captured() added files before the first
+	 * listing; index lookups must list the folder first. */
+	int pending_files;
 
 	struct _CameraFilesystemFolder *next; /* chain in same folder */
 	struct _CameraFilesystemFolder *folders; /* childchain of this folder */
@@ -293,6 +299,28 @@ struct _CameraFilesystem {
 	}								\
 }
 
+/* Free a file entry that is no longer linked into a folder. */
+static void
+free_file (CameraFilesystem *fs, CameraFilesystemFile *file)
+{
+	gp_filesystem_lru_remove_one (fs, file);
+	/* Get rid of cached files */
+	if (file->preview)
+		gp_file_unref (file->preview);
+	if (file->normal)
+		gp_file_unref (file->normal);
+	if (file->raw)
+		gp_file_unref (file->raw);
+	if (file->audio)
+		gp_file_unref (file->audio);
+	if (file->exif)
+		gp_file_unref (file->exif);
+	if (file->metadata)
+		gp_file_unref (file->metadata);
+	free (file->name);
+	free (file);
+}
+
 static int
 delete_all_files (CameraFilesystem *fs, CameraFilesystemFolder *folder)
 {
@@ -303,39 +331,13 @@ delete_all_files (CameraFilesystem *fs, CameraFilesystemFolder *folder)
 
 	file = folder->files;
 	while (file) {
-		CameraFilesystemFile	*next;
-		/* Get rid of cached files */
-		gp_filesystem_lru_remove_one (fs, file);
-		if (file->preview) {
-			gp_file_unref (file->preview);
-			file->preview = NULL;
-		}
-		if (file->normal) {
-			gp_file_unref (file->normal);
-			file->normal = NULL;
-		}
-		if (file->raw) {
-			gp_file_unref (file->raw);
-			file->raw = NULL;
-		}
-		if (file->audio) {
-			gp_file_unref (file->audio);
-			file->audio = NULL;
-		}
-		if (file->exif) {
-			gp_file_unref (file->exif);
-			file->exif = NULL;
-		}
-		if (file->metadata) {
-			gp_file_unref (file->metadata);
-			file->metadata = NULL;
-		}
-		next = file->next;
-		free (file->name);
-		free (file);
+		CameraFilesystemFile	*next = file->next;
+
+		free_file (fs, file);
 		file = next;
 	}
 	folder->files = NULL;
+	folder->pending_files = 0;
 	return (GP_OK);
 }
 
@@ -455,6 +457,21 @@ lookup_folder_file (
 
 	GP_LOG_D ("Lookup folder %s file %s", folder, filename);
 	CR (find_folder (fs, folder, &xf, context));
+	/*
+	 * A dirty folder can hold files added by
+	 * gp_filesystem_append_captured() (e.g. after a capture). Use them
+	 * before listing the whole folder from the camera. Other entries of
+	 * a dirty folder may be stale, so they are not used.
+	 */
+	if (xf->files_dirty) {
+		for (f = xf->files; f; f = f->next) {
+			if (f->pending && !strcmp (f->name, filename)) {
+				*xfile = f;
+				*xfolder = xf;
+				return GP_OK;
+			}
+		}
+	}
 	/* Check if we need to load the filelist of the folder ... */
 	if (xf->files_dirty) {
 		CameraList	*list;
@@ -793,11 +810,87 @@ gp_filesystem_append (CameraFilesystem *fs, const char *folder,
 		ret = gp_filesystem_list_files (fs, folder, xlist, context);
 		gp_list_free (xlist);
 		CR (ret);
+		/* listing may have changed the tree */
+		CR (find_folder (fs, folder, &f, context));
 	}
 	ret = internal_append (fs, f, filename, context);
 	if (ret == GP_ERROR_FILE_EXISTS) /* not an error here ... just in case we add files twice to the list */
 		ret = GP_OK;
 	return ret;
+}
+
+static CameraFilesystemFile *take_file (CameraFilesystemFile **head, const char *name);
+
+/**
+ * \brief Add a file that the camera has just created to the filesystem
+ * \param fs a #CameraFilesystem
+ * \param folder the folder where the file is located on the camera
+ * \param filename the name of the file
+ * \param context a #GPContext
+ *
+ * Like gp_filesystem_append(), but does not list the folder from the
+ * camera first if it has not been listed yet, which can take long for a
+ * folder with many files. Use it only for a file that exists on the
+ * camera and that the folder listing (file_list_func) returns, e.g. an
+ * image just captured to the memory card. For a file kept only in the
+ * filesystem (e.g. one captured to the camera's RAM and stored with
+ * gp_filesystem_set_file_noop()) use gp_filesystem_append().
+ *
+ * The file can be looked up, downloaded and deleted without listing the
+ * folder. The first listing of the folder still queries the camera for
+ * its complete contents and keeps what is known about this file; if the
+ * listing does not include the file, it is kept at the end, as
+ * gp_filesystem_append() would have.
+ *
+ * \return a gphoto2 error code.
+ **/
+int
+gp_filesystem_append_captured (CameraFilesystem *fs, const char *folder,
+			       const char *filename, GPContext *context)
+{
+	CameraFilesystemFolder *f;
+	CameraFilesystemFile *file;
+	int ret;
+
+	C_PARAMS (fs && folder && filename);
+	CC (context);
+	CA (folder, context);
+
+	f = lookup_folder (fs, fs->rootfolder, folder, NULL, context);
+	if (!f)
+		CR (append_folder (fs, folder, &f, context));
+	if (f->files_dirty) {
+		for (file = f->files; file; file = file->next)
+			if (!strcmp (file->name, filename))
+				break;
+		if (file && file->pending) /* added twice, not an error */
+			return GP_OK;
+		if (file) {
+			/*
+			 * Lookups do not use the other entries of an unlisted
+			 * folder, as they may be stale: e.g. a file uploaded
+			 * or deleted since, whose name the camera now reuses.
+			 * Replace the entry, so that none of its cached info
+			 * or data is taken for the new file.
+			 */
+			GP_LOG_D ("Replacing stale entry %s/%s", folder, filename);
+			free_file (fs, take_file (&f->files, filename));
+		}
+	}
+	ret = internal_append (fs, f, filename, context);
+	if (ret == GP_ERROR_FILE_EXISTS) /* added twice, not an error */
+		return GP_OK;
+	CR (ret);
+	/* A folder that has been listed just gets the file appended. */
+	if (!f->files_dirty)
+		return GP_OK;
+
+	GP_LOG_D ("Appended captured %s/%s to unlisted folder", folder, filename);
+	for (file = f->files; file->next; file = file->next)
+		;
+	file->pending = 1;
+	f->pending_files = 1;
+	return GP_OK;
 }
 
 
@@ -840,33 +933,6 @@ delete_file (CameraFilesystem *fs, CameraFilesystemFolder *folder, CameraFilesys
 {
 	CameraFilesystemFile **prev;
 
-	gp_filesystem_lru_remove_one (fs, file);
-	/* Get rid of cached files */
-	if (file->preview) {
-		gp_file_unref (file->preview);
-		file->preview = NULL;
-	}
-	if (file->normal) {
-		gp_file_unref (file->normal);
-		file->normal = NULL;
-	}
-	if (file->raw) {
-		gp_file_unref (file->raw);
-		file->raw = NULL;
-	}
-	if (file->audio) {
-		gp_file_unref (file->audio);
-		file->audio = NULL;
-	}
-	if (file->exif) {
-		gp_file_unref (file->exif);
-		file->exif = NULL;
-	}
-	if (file->metadata) {
-		gp_file_unref (file->metadata);
-		file->metadata = NULL;
-	}
-
 	prev = &(folder->files);
 	while ((*prev) && ((*prev) != file))
 		prev = &((*prev)->next);
@@ -874,9 +940,72 @@ delete_file (CameraFilesystem *fs, CameraFilesystemFolder *folder, CameraFilesys
 		return GP_ERROR;
 	*prev = file->next;
 	file->next = NULL;
-	free (file->name);
-	free (file);
+	free_file (fs, file);
 	return (GP_OK);
+}
+
+/* Unlink the entry named 'name' from the list at *head and return it. */
+static CameraFilesystemFile *
+take_file (CameraFilesystemFile **head, const char *name)
+{
+	CameraFilesystemFile *file;
+
+	for (; *head; head = &(*head)->next) {
+		if (!strcmp ((*head)->name, name)) {
+			file = *head;
+			*head = file->next;
+			file->next = NULL;
+			return file;
+		}
+	}
+	return NULL;
+}
+
+/* Append an unlinked entry at the end of the folder's file list. */
+static void
+link_file_last (CameraFilesystemFolder *folder, CameraFilesystemFile *file)
+{
+	CameraFilesystemFile **tail = &folder->files;
+
+	while (*tail)
+		tail = &(*tail)->next;
+	*tail = file;
+	file->next = NULL;
+}
+
+static int
+folder_has_file (const CameraFilesystemFolder *folder, const char *name)
+{
+	const CameraFilesystemFile *file;
+
+	for (file = folder->files; file; file = file->next)
+		if (!strcmp (file->name, name))
+			return 1;
+	return 0;
+}
+
+/*
+ * Index based lookups need the complete listing. If
+ * gp_filesystem_append_captured() added files to this folder before its
+ * first listing (even if they have been deleted again), list it now, as
+ * gp_filesystem_append() would have done. Other unlisted folders are left
+ * alone, as before.
+ */
+static int
+list_partial_folder (CameraFilesystem *fs, const char *folder,
+		     CameraFilesystemFolder **f, GPContext *context)
+{
+	CameraList	*list;
+	int		ret;
+
+	if (!(*f)->files_dirty || !(*f)->pending_files)
+		return GP_OK;
+	CR (gp_list_new (&list));
+	ret = gp_filesystem_list_files (fs, folder, list, context);
+	gp_list_free (list);
+	CR (ret);
+	/* look the folder up again, listing may have changed the tree */
+	return find_folder (fs, folder, f, context);
 }
 
 static int
@@ -993,12 +1122,30 @@ gp_filesystem_list_files (CameraFilesystem *fs, const char *folder,
 	/* Search the folder */
 	CR (find_folder (fs, folder, &f, context));
 
-	/* If the folder is dirty, delete the contents and query the camera */
+	/* If the folder is dirty, query the camera */
 	if (f->files_dirty && fs->file_list_func) {
+		CameraFilesystemFile	*pending = NULL, **tail = &pending, *next;
+		int had_pending = f->pending_files;
 		int ret;
 
 		GP_LOG_D ("Querying folder %s...", folder);
-		CR (delete_all_files (fs, f));
+		/*
+		 * Drop the cached contents, but set aside the files that
+		 * gp_filesystem_append_captured() added before this first
+		 * listing: the camera lists them too, and reusing them keeps
+		 * their info and cached data.
+		 */
+		for (file = f->files; file; file = next) {
+			next = file->next;
+			file->next = NULL;
+			if (file->pending) {
+				*tail = file;
+				tail = &file->next;
+			} else
+				free_file (fs, file);
+		}
+		f->files = NULL;
+		f->pending_files = 0;
 
 		/* set it to non-dirty now, so we do not recurse via _append. */
 		f->files_dirty = 0;
@@ -1007,22 +1154,68 @@ gp_filesystem_list_files (CameraFilesystem *fs, const char *folder,
 			ret = count = gp_list_count (list);
 			for (y = 0; ret >= GP_OK && y < count; y++) {
 				ret = gp_list_get_name (list, y, &name);
-				if (ret >= GP_OK)
+				if (ret < GP_OK)
+					break;
+				file = take_file (&pending, name);
+				if (file && folder_has_file (f, name)) {
+					/* the driver appended it while listing */
+					free_file (fs, file);
+					continue;
+				}
+				/* reused entries stay pending until the listing
+				 * has succeeded */
+				if (file)
+					link_file_last (f, file);
+				else
 					ret = internal_append (fs, f, name, context);
 			}
 		}
 		if (ret < GP_OK) {
 			/* Do not cache a failed (e.g. camera disconnected) or
-			 * partial listing, so the next call queries again. */
-			delete_all_files (fs, f);
+			 * partial listing, so the next call queries again. Keep
+			 * the captured files, they are still on the camera. */
+			CameraFilesystemFile *keep = pending;
+
+			for (file = f->files; file; file = next) {
+				next = file->next;
+				file->next = NULL;
+				if (file->pending) {
+					file->next = keep;
+					keep = file;
+				} else
+					free_file (fs, file);
+			}
+			f->files = keep;
+			/* still unlisted: index lookups must list it, even if
+			 * the captured files have been deleted meanwhile */
+			f->pending_files = had_pending || (keep != NULL);
 			f->files_dirty = 1;
 			gp_list_reset (list);
 			return ret;
 		}
+		/*
+		 * Keep captured files the camera does not list, at the end, as
+		 * gp_filesystem_append() would have: it lists the folder first
+		 * and adds the file afterwards, whatever the listing returned.
+		 * A driver may list a folder it cannot resolve as empty (ptp2's
+		 * generic_list_func() does) and still serve the captured file.
+		 */
+		while (pending) {
+			file = pending;
+			pending = file->next;
+			file->next = NULL;
+			if (folder_has_file (f, file->name))
+				free_file (fs, file);
+			else
+				link_file_last (f, file);
+		}
 		gp_list_reset (list);
 	}
-	/* The folder is clean now */
+	/* The folder is clean now, so none of its files is pending any more */
 	f->files_dirty = 0;
+	f->pending_files = 0;
+	for (file = f->files; file; file = file->next)
+		file->pending = 0;
 
 	file = f->files;
 	while (file) {
@@ -1069,15 +1262,35 @@ gp_filesystem_list_folders (CameraFilesystem *fs, const char *folder,
 
 	/* If the folder is dirty, query the contents. */
 	if (f->folders_dirty && fs->folder_list_func) {
+		CameraFilesystemFolder	**cur;
+
 		GP_LOG_D ("... is dirty, getting from camera");
 		CR (fs->folder_list_func (fs, folder, list,
 					  fs->data, context));
-		CR (delete_all_folders (fs, folder, context));
+
+		/*
+		 * Merge the listing into what is known. Subfolders that still
+		 * exist keep their contents: a capture may have appended a file
+		 * to one (see gp_filesystem_append), and callers can hold
+		 * pointers to them. Only remove the ones that are gone.
+		 */
+		cur = &f->folders;
+		while (*cur) {
+			if (gp_list_find_by_name (list, NULL, (*cur)->name) < GP_OK) {
+				recurse_delete_folder (fs, *cur);
+				delete_folder (fs, cur); /* will also advance to next */
+			} else
+				cur = &(*cur)->next;
+		}
 
 		CR (count = gp_list_count (list));
 		for (y = 0; y < count; y++) {
 			CR (gp_list_get_name (list, y, &name));
-			CR (append_folder_one (f, name, NULL));
+			for (new = f->folders; new; new = new->next)
+				if (!strcmp (new->name, name))
+					break;
+			if (!new)
+				CR (append_folder_one (f, name, NULL));
 		}
 		/* FIXME: why not just return (GP_OK); ? the list should be fine */
 		gp_list_reset (list);
@@ -1117,6 +1330,7 @@ gp_filesystem_count (CameraFilesystem *fs, const char *folder,
 	CA (folder, context);
 
 	CR (find_folder (fs, folder, &f, context));
+	CR (list_partial_folder (fs, folder, &f, context));
 
 	x = 0;
 	file = f->files;
@@ -1381,6 +1595,7 @@ gp_filesystem_name (CameraFilesystem *fs, const char *folder, int filenumber,
 	CA (folder, context);
 
 	CR (find_folder (fs, folder, &f, context));
+	CR (list_partial_folder (fs, folder, &f, context));
 
 	file = f->files;
 	for (count = 0; file && (count != filenumber); count++)
@@ -1422,6 +1637,7 @@ gp_filesystem_number (CameraFilesystem *fs, const char *folder,
 	CA (folder, context);
 
 	CR (find_folder (fs, folder, &f, context));
+	CR (list_partial_folder (fs, folder, &f, context));
 
 	file = f->files;
 	num = 0;
